@@ -168,6 +168,17 @@
           "minimum": 0,
           "description": "Custom 5h token budget. When > 0, overrides both `claudeUsage.plan` and the autodetected plan. Useful for Team/Enterprise tiers where Anthropic does not publish a fixed token cap — calibrate against claude.ai's 'Current session' percentage."
         },
+        "claudeUsage.weeklyEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a secondary 7-day Claude usage bar (like Codex's weekly window). Computed from the same local JSONL token counts as the 5h bar."
+        },
+        "claudeUsage.customWeeklyLimitTokens": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Custom 7-day token budget. When > 0, overrides the plan-derived weekly default. Calibrate against claude.ai's 'Weekly · All models' percentage."
+        },
         "copilotUsage.enabled": {
           "type": "boolean",
           "default": true,

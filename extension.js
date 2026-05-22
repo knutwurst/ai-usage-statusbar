@@ -19,7 +19,9 @@ const RETRY_DELAY_MS = 1200;
 const CLAUDE_OAUTH_TIMEOUT_MS = 12000;
 const OPENAI_WEB_TIMEOUT_MS = 12000;
 const CLAUDE_SESSION_WINDOW_MS = 5 * 60 * 60 * 1000; // 5 hours
+const CLAUDE_WEEKLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const CLAUDE_PLAN_TOKEN_LIMITS = { pro: 44000, max_5: 88000, max5: 88000, max_20: 220000, max20: 220000, team: 44000 };
+const CLAUDE_PLAN_WEEKLY_TOKEN_LIMITS = { pro: 308000, max_5: 616000, max5: 616000, max_20: 1540000, max20: 1540000, team: 308000 };
 const GEMINI_TIMEOUT_MS = 12000;
 const KIMI_TIMEOUT_MS = 8000;
 const KIMI_API_BASE = 'https://api.kimi.com/coding/v1';
@@ -1292,6 +1294,8 @@ function getConfig() {
     claudeCommandTimeoutMs: config.get('claudeUsage.commandTimeoutMs', 8000),
     claudePlan: config.get('claudeUsage.plan', 'auto'),
     claudeCustomLimitTokens: config.get('claudeUsage.customLimitTokens', 0),
+    claudeWeeklyEnabled: config.get('claudeUsage.weeklyEnabled', true),
+    claudeCustomWeeklyLimitTokens: config.get('claudeUsage.customWeeklyLimitTokens', 0),
     copilotCommandTimeoutMs: config.get('copilotUsage.commandTimeoutMs', 8000),
   };
 }
@@ -1399,7 +1403,7 @@ async function fetchClaudeUsage(output) {
 
     // ── 1순위: 로컬 JSONL 토큰 카운트 ──────────────────────────────────────
     // 최근 5시간 내 Claude Code 세션 데이터가 있으면 API 호출 없이 바로 표시
-    const tokenResult = buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, cfg.claudePlan, cfg.claudeCustomLimitTokens);
+    const tokenResult = buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, cfg.claudePlan, cfg.claudeCustomLimitTokens, cfg.claudeWeeklyEnabled, cfg.claudeCustomWeeklyLimitTokens);
     if (tokenResult) {
       output.appendLine(`[info:claude] local token count: ${tokenResult.usedTokens}/${tokenResult.planLimit} tokens`);
       lastClaudeRateLimitResult = tokenResult.result;
@@ -2480,12 +2484,16 @@ function readLatestTokenCountByLimit(filePath) {
  * 로컬 JSONL 파일에서 현재 5시간 세션의 토큰 사용량을 읽어 rateLimits 객체를 생성.
  * API 429 오류 시 fallback으로 사용.
  */
-function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, planOverride, customLimitTokens) {
+function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, planOverride, customLimitTokens, weeklyEnabled, customWeeklyLimitTokens) {
   try {
     // Determine plan limit. Priority: customLimitTokens > plan setting > credentials.json > default (pro).
-    let planLimit = 44000; // default: pro
+    let planLimit = 44000; // default: pro (5h)
+    let weeklyLimit = 308000; // default: pro (7d)
     let planSource = 'default';
+    let weeklySource = 'default';
+    let detectedPlanKey = 'pro';
     const customLimit = Number(customLimitTokens);
+    const customWeekly = Number(customWeeklyLimitTokens);
     if (Number.isFinite(customLimit) && customLimit > 0) {
       planLimit = customLimit;
       planSource = `setting customLimitTokens (${customLimit.toLocaleString()})`;
@@ -2494,6 +2502,7 @@ function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output
       if (override && override !== 'auto' && CLAUDE_PLAN_TOKEN_LIMITS[override]) {
         planLimit = CLAUDE_PLAN_TOKEN_LIMITS[override];
         planSource = `setting plan (${override})`;
+        detectedPlanKey = override;
       } else {
         try {
           if (fs.existsSync(credPath)) {
@@ -2502,12 +2511,24 @@ function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output
             if (subType && CLAUDE_PLAN_TOKEN_LIMITS[subType]) {
               planLimit = CLAUDE_PLAN_TOKEN_LIMITS[subType];
               planSource = `credentials.json (${subType})`;
+              detectedPlanKey = subType;
             }
           }
         } catch (_e) { /* ignore */ }
       }
     }
-    if (output) output.appendLine(`[info:claude] plan=${planLimit} tokens / 5h (${planSource})`);
+    // Weekly limit follows the same priority but with its own custom setting.
+    if (Number.isFinite(customWeekly) && customWeekly > 0) {
+      weeklyLimit = customWeekly;
+      weeklySource = `setting customWeeklyLimitTokens (${customWeekly.toLocaleString()})`;
+    } else if (CLAUDE_PLAN_WEEKLY_TOKEN_LIMITS[detectedPlanKey]) {
+      weeklyLimit = CLAUDE_PLAN_WEEKLY_TOKEN_LIMITS[detectedPlanKey];
+      weeklySource = `plan default (${detectedPlanKey})`;
+    }
+    if (output) {
+      output.appendLine(`[info:claude] plan=${planLimit} tokens / 5h (${planSource})`);
+      if (weeklyEnabled) output.appendLine(`[info:claude] weekly=${weeklyLimit} tokens / 7d (${weeklySource})`);
+    }
 
     if (!fs.existsSync(projectsRoot)) {
       return null;
@@ -2527,9 +2548,15 @@ function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output
       }
     }
 
-    // 각 파일에서 최근 5시간 내 assistant 메시지의 토큰 수집 (UUID 기반 dedup)
+    // Collect assistant-message tokens within the larger window (7d) so we
+    // can derive both the 5h "current session" and the 7d "weekly" bars in
+    // a single pass. UUID-based dedup avoids double-counting sessions that
+    // span multiple jsonl files.
     const now = Date.now();
-    const windowStart = now - CLAUDE_SESSION_WINDOW_MS;
+    const wantWeekly = weeklyEnabled !== false;
+    const collectWindowMs = wantWeekly ? CLAUDE_WEEKLY_WINDOW_MS : CLAUDE_SESSION_WINDOW_MS;
+    const collectStart = now - collectWindowMs;
+    const sessionStartCutoff = now - CLAUDE_SESSION_WINDOW_MS;
     const seenUuids = new Set();
     const messages = [];
 
@@ -2546,7 +2573,7 @@ function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output
           if (msgId && seenUuids.has(msgId)) continue;
           if (msgId) seenUuids.add(msgId);
           const ts = obj?.timestamp ? new Date(obj.timestamp).getTime() : 0;
-          if (!ts || ts < windowStart) continue;
+          if (!ts || ts < collectStart) continue;
           const usage = obj?.message?.usage;
           if (!usage) continue;
           const tokens = (usage.input_tokens || 0) + (usage.output_tokens || 0);
@@ -2557,25 +2584,45 @@ function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output
 
     if (messages.length === 0) return null;
 
-    // 가장 오래된 메시지 기준으로 5시간 윈도우 세션 시작 계산
     messages.sort((a, b) => a.ts - b.ts);
-    const sessionStart = messages[0].ts;
-    const sessionEnd = sessionStart + CLAUDE_SESSION_WINDOW_MS;
-    const usedTokens = messages.reduce((s, m) => s + m.tokens, 0);
+
+    // 5h "current session" window — oldest message in the last 5h anchors the reset.
+    const sessionMessages = messages.filter((m) => m.ts >= sessionStartCutoff);
+    const usedTokens = sessionMessages.reduce((s, m) => s + m.tokens, 0);
     const usedPercent = Math.min((usedTokens / planLimit) * 100, 100);
+    const sessionStart = sessionMessages.length > 0 ? sessionMessages[0].ts : now;
+    const sessionEnd = sessionStart + CLAUDE_SESSION_WINDOW_MS;
     const resetsAtSec = Math.floor(sessionEnd / 1000);
+
+    // 7d "weekly" window — sum of all collected messages, reset relative to the oldest.
+    let secondary = null;
+    let weeklyUsedTokens = 0;
+    if (wantWeekly) {
+      weeklyUsedTokens = messages.reduce((s, m) => s + m.tokens, 0);
+      const weeklyUsedPercent = Math.min((weeklyUsedTokens / weeklyLimit) * 100, 100);
+      const weeklyEnd = messages[0].ts + CLAUDE_WEEKLY_WINDOW_MS;
+      secondary = {
+        used_percent: weeklyUsedPercent,
+        resets_at: Math.floor(weeklyEnd / 1000),
+      };
+    }
 
     const rateLimits = {
       primary: { used_percent: usedPercent, resets_at: resetsAtSec },
-      secondary: null,
+      secondary,
     };
     const summary = formatRateLimitSingleWindowSummary(rateLimits);
-    const raw = `Claude session tokens: ${usedTokens.toLocaleString()} / ${planLimit.toLocaleString()}`;
+    const rawLines = [`Claude session tokens: ${usedTokens.toLocaleString()} / ${planLimit.toLocaleString()}`];
+    let sourceLabel = `Source: local JSONL token count (${usedTokens.toLocaleString()}/${planLimit.toLocaleString()} tokens)`;
+    if (secondary) {
+      rawLines.push(`Claude weekly tokens: ${weeklyUsedTokens.toLocaleString()} / ${weeklyLimit.toLocaleString()}`);
+      sourceLabel += ` + weekly (${weeklyUsedTokens.toLocaleString()}/${weeklyLimit.toLocaleString()})`;
+    }
     const result = {
       ok: true,
       summary,
-      raw,
-      sourceLabel: `Source: local JSONL token count (${usedTokens.toLocaleString()}/${planLimit.toLocaleString()} tokens)`,
+      raw: rawLines.join('\n'),
+      sourceLabel,
       rateLimits,
       groups: [{ label: 'Claude', rateLimits }],
     };
