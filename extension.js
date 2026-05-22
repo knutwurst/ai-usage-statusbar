@@ -1290,6 +1290,8 @@ function getConfig() {
     claudeSessionsRoot: config.get('claudeUsage.sessionsRoot', '~/.claude/projects'),
     claudeCommand: config.get('claudeUsage.command', ''),
     claudeCommandTimeoutMs: config.get('claudeUsage.commandTimeoutMs', 8000),
+    claudePlan: config.get('claudeUsage.plan', 'auto'),
+    claudeCustomLimitTokens: config.get('claudeUsage.customLimitTokens', 0),
     copilotCommandTimeoutMs: config.get('copilotUsage.commandTimeoutMs', 8000),
   };
 }
@@ -1397,7 +1399,7 @@ async function fetchClaudeUsage(output) {
 
     // ── 1순위: 로컬 JSONL 토큰 카운트 ──────────────────────────────────────
     // 최근 5시간 내 Claude Code 세션 데이터가 있으면 API 호출 없이 바로 표시
-    const tokenResult = buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output);
+    const tokenResult = buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, cfg.claudePlan, cfg.claudeCustomLimitTokens);
     if (tokenResult) {
       output.appendLine(`[info:claude] local token count: ${tokenResult.usedTokens}/${tokenResult.planLimit} tokens`);
       lastClaudeRateLimitResult = tokenResult.result;
@@ -2478,17 +2480,34 @@ function readLatestTokenCountByLimit(filePath) {
  * 로컬 JSONL 파일에서 현재 5시간 세션의 토큰 사용량을 읽어 rateLimits 객체를 생성.
  * API 429 오류 시 fallback으로 사용.
  */
-function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output) {
+function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, planOverride, customLimitTokens) {
   try {
-    // 플랜 한도 결정 (credentials.json의 subscriptionType 참고)
-    let planLimit = 44000; // 기본 pro
-    try {
-      if (fs.existsSync(credPath)) {
-        const cred = JSON.parse(fs.readFileSync(credPath, 'utf8'));
-        const subType = (cred?.claudeAiOauth?.subscriptionType || '').toLowerCase();
-        planLimit = CLAUDE_PLAN_TOKEN_LIMITS[subType] || 44000;
+    // Determine plan limit. Priority: customLimitTokens > plan setting > credentials.json > default (pro).
+    let planLimit = 44000; // default: pro
+    let planSource = 'default';
+    const customLimit = Number(customLimitTokens);
+    if (Number.isFinite(customLimit) && customLimit > 0) {
+      planLimit = customLimit;
+      planSource = `setting customLimitTokens (${customLimit.toLocaleString()})`;
+    } else {
+      const override = (planOverride || '').toLowerCase();
+      if (override && override !== 'auto' && CLAUDE_PLAN_TOKEN_LIMITS[override]) {
+        planLimit = CLAUDE_PLAN_TOKEN_LIMITS[override];
+        planSource = `setting plan (${override})`;
+      } else {
+        try {
+          if (fs.existsSync(credPath)) {
+            const cred = JSON.parse(fs.readFileSync(credPath, 'utf8'));
+            const subType = (cred?.claudeAiOauth?.subscriptionType || '').toLowerCase();
+            if (subType && CLAUDE_PLAN_TOKEN_LIMITS[subType]) {
+              planLimit = CLAUDE_PLAN_TOKEN_LIMITS[subType];
+              planSource = `credentials.json (${subType})`;
+            }
+          }
+        } catch (_e) { /* ignore */ }
       }
-    } catch (_e) { /* ignore */ }
+    }
+    if (output) output.appendLine(`[info:claude] plan=${planLimit} tokens / 5h (${planSource})`);
 
     if (!fs.existsSync(projectsRoot)) {
       return null;

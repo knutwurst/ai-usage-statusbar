@@ -149,6 +149,25 @@
           "minimum": 1000,
           "description": "Timeout for Claude usage command."
         },
+        "claudeUsage.plan": {
+          "type": "string",
+          "default": "auto",
+          "enum": ["auto", "pro", "max_5", "max_20", "team"],
+          "enumDescriptions": [
+            "Detect from ~/.claude/.credentials.json; fall back to pro (44k tokens/5h)",
+            "Pro: 44,000 tokens / 5h",
+            "Max 5: 88,000 tokens / 5h",
+            "Max 20: 220,000 tokens / 5h",
+            "Team: 44,000 tokens / 5h"
+          ],
+          "description": "Claude subscription plan used to compute the 5h token quota. Use this when the extension cannot detect the plan automatically (e.g. credentials stored in the system keychain instead of ~/.claude/.credentials.json)."
+        },
+        "claudeUsage.customLimitTokens": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Custom 5h token budget. When > 0, overrides both `claudeUsage.plan` and the autodetected plan. Useful for Team/Enterprise tiers where Anthropic does not publish a fixed token cap — calibrate against claude.ai's 'Current session' percentage."
+        },
         "copilotUsage.enabled": {
           "type": "boolean",
           "default": true,
