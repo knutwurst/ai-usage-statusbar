@@ -1646,6 +1646,32 @@ async function fetchCopilotUsageFromGithub(output) {
     const snapshots = data?.quota_snapshots ? Object.values(data.quota_snapshots) : [];
     const premium = snapshots.find((q) => q?.quota_id === 'premium_interactions') || snapshots[0];
     if (!premium) {
+      // Copilot Free returns no quota_snapshots; instead it exposes
+      // limited_user_quotas (remaining) and monthly_quotas (total).
+      const limited = data?.limited_user_quotas;
+      const monthly = data?.monthly_quotas;
+      if (limited && monthly) {
+        const buckets = ['chat', 'completions'].map((k) => {
+          const remaining = Number(limited?.[k]);
+          const total = Number(monthly?.[k]);
+          if (!Number.isFinite(remaining) || !Number.isFinite(total) || total <= 0) return null;
+          return { key: k, remaining, total, leftPercent: Math.round((remaining / total) * 100) };
+        }).filter(Boolean);
+        if (buckets.length > 0) {
+          const worst = buckets.reduce((a, b) => (a.leftPercent <= b.leftPercent ? a : b));
+          const resetEpoch = isoToEpochSeconds(data?.limited_user_reset_date);
+          const summary = `M${worst.leftPercent}% ${formatTimeRemainingShort(resetEpoch)}`;
+          const raw = buckets.map((b) => `${b.key} ${b.remaining}/${b.total} (${b.leftPercent}%)`).join(' | ')
+            + (resetEpoch ? ` (reset ${formatReset(resetEpoch)})` : '');
+          return {
+            ok: true,
+            summary,
+            raw,
+            sourceLabel: 'Source: GitHub Copilot API (free tier)',
+            quota: { leftPercent: worst.leftPercent, resetsAt: resetEpoch, window: 'monthly' },
+          };
+        }
+      }
       const plan = data?.copilot_plan || data?.access_type_sku || 'unknown';
       return {
         ok: true,
