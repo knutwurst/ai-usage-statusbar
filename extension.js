@@ -1296,6 +1296,7 @@ function getConfig() {
     claudeCustomLimitTokens: config.get('claudeUsage.customLimitTokens', 0),
     claudeWeeklyEnabled: config.get('claudeUsage.weeklyEnabled', true),
     claudeCustomWeeklyLimitTokens: config.get('claudeUsage.customWeeklyLimitTokens', 0),
+    claudeWeeklyAnchor: config.get('claudeUsage.weeklyAnchor', ''),
     copilotCommandTimeoutMs: config.get('copilotUsage.commandTimeoutMs', 8000),
   };
 }
@@ -1403,7 +1404,7 @@ async function fetchClaudeUsage(output) {
 
     // ── 1순위: 로컬 JSONL 토큰 카운트 ──────────────────────────────────────
     // 최근 5시간 내 Claude Code 세션 데이터가 있으면 API 호출 없이 바로 표시
-    const tokenResult = buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, cfg.claudePlan, cfg.claudeCustomLimitTokens, cfg.claudeWeeklyEnabled, cfg.claudeCustomWeeklyLimitTokens);
+    const tokenResult = buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, cfg.claudePlan, cfg.claudeCustomLimitTokens, cfg.claudeWeeklyEnabled, cfg.claudeCustomWeeklyLimitTokens, cfg.claudeWeeklyAnchor);
     if (tokenResult) {
       output.appendLine(`[info:claude] local token count: ${tokenResult.usedTokens}/${tokenResult.planLimit} tokens`);
       lastClaudeRateLimitResult = tokenResult.result;
@@ -2481,10 +2482,41 @@ function readLatestTokenCountByLimit(filePath) {
 }
 
 /**
+ * Parse a weekly-anchor spec like "sun 14:00" / "mon 09:30".
+ * Day names: sun, mon, tue, wed, thu, fri, sat (case-insensitive, 3-letter).
+ * Returns `{ dow: 0-6, hour, minute }` or null on parse failure.
+ * `dow` follows JS Date.getDay(): 0 = Sunday.
+ */
+function parseClaudeWeeklyAnchor(spec) {
+  if (typeof spec !== 'string') return null;
+  const m = spec.trim().toLowerCase().match(/^(sun|mon|tue|wed|thu|fri|sat)\s+(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const dows = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+  const dow = dows[m[1]];
+  const hour = parseInt(m[2], 10);
+  const minute = parseInt(m[3], 10);
+  if (hour > 23 || minute > 59) return null;
+  return { dow, hour, minute };
+}
+
+/**
+ * Given a current Date and a weekly anchor (dow/hour/minute in local time),
+ * return the timestamp (ms) of the *next* anchor strictly after `now`.
+ */
+function nextClaudeWeeklyResetMs(now, anchor) {
+  const d = new Date(now);
+  const candidate = new Date(d.getFullYear(), d.getMonth(), d.getDate(), anchor.hour, anchor.minute, 0, 0);
+  let daysUntil = (anchor.dow - candidate.getDay() + 7) % 7;
+  if (daysUntil === 0 && candidate.getTime() <= now) daysUntil = 7;
+  candidate.setDate(candidate.getDate() + daysUntil);
+  return candidate.getTime();
+}
+
+/**
  * 로컬 JSONL 파일에서 현재 5시간 세션의 토큰 사용량을 읽어 rateLimits 객체를 생성.
  * API 429 오류 시 fallback으로 사용.
  */
-function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, planOverride, customLimitTokens, weeklyEnabled, customWeeklyLimitTokens) {
+function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output, planOverride, customLimitTokens, weeklyEnabled, customWeeklyLimitTokens, weeklyAnchor) {
   try {
     // Determine plan limit. Priority: customLimitTokens > plan setting > credentials.json > default (pro).
     let planLimit = 44000; // default: pro (5h)
@@ -2552,10 +2584,21 @@ function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output
     // can derive both the 5h "current session" and the 7d "weekly" bars in
     // a single pass. UUID-based dedup avoids double-counting sessions that
     // span multiple jsonl files.
+    //
+    // The weekly window can either be a rolling 7-day box (default) or
+    // anchored to a fixed weekday/time when `weeklyAnchor` is set — matching
+    // claude.ai's "Wöchentlich · Reset So 14:00" reset semantics.
     const now = Date.now();
     const wantWeekly = weeklyEnabled !== false;
+    const anchor = wantWeekly ? parseClaudeWeeklyAnchor(weeklyAnchor) : null;
+    let weeklyResetMs = null;
+    let weeklyStartMs = null;
+    if (anchor) {
+      weeklyResetMs = nextClaudeWeeklyResetMs(now, anchor);
+      weeklyStartMs = weeklyResetMs - CLAUDE_WEEKLY_WINDOW_MS;
+    }
     const collectWindowMs = wantWeekly ? CLAUDE_WEEKLY_WINDOW_MS : CLAUDE_SESSION_WINDOW_MS;
-    const collectStart = now - collectWindowMs;
+    const collectStart = anchor ? weeklyStartMs : (now - collectWindowMs);
     const sessionStartCutoff = now - CLAUDE_SESSION_WINDOW_MS;
     const seenUuids = new Set();
     const messages = [];
@@ -2594,13 +2637,14 @@ function buildClaudeRateLimitsFromLocalTokenCount(projectsRoot, credPath, output
     const sessionEnd = sessionStart + CLAUDE_SESSION_WINDOW_MS;
     const resetsAtSec = Math.floor(sessionEnd / 1000);
 
-    // 7d "weekly" window — sum of all collected messages, reset relative to the oldest.
+    // 7d "weekly" window — anchored to a fixed weekday/time if configured,
+    // otherwise rolling relative to the oldest collected message.
     let secondary = null;
     let weeklyUsedTokens = 0;
     if (wantWeekly) {
       weeklyUsedTokens = messages.reduce((s, m) => s + m.tokens, 0);
       const weeklyUsedPercent = Math.min((weeklyUsedTokens / weeklyLimit) * 100, 100);
-      const weeklyEnd = messages[0].ts + CLAUDE_WEEKLY_WINDOW_MS;
+      const weeklyEnd = anchor ? weeklyResetMs : (messages[0].ts + CLAUDE_WEEKLY_WINDOW_MS);
       secondary = {
         used_percent: weeklyUsedPercent,
         resets_at: Math.floor(weeklyEnd / 1000),

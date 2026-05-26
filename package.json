@@ -179,6 +179,12 @@
           "minimum": 0,
           "description": "Custom 7-day token budget. When > 0, overrides the plan-derived weekly default. Calibrate against claude.ai's 'Weekly · All models' percentage."
         },
+        "claudeUsage.weeklyAnchor": {
+          "type": "string",
+          "default": "",
+          "pattern": "^$|^(sun|mon|tue|wed|thu|fri|sat) \\d{1,2}:\\d{2}$",
+          "description": "Optional anchor for the weekly window, matching claude.ai's fixed weekly reset (e.g. `sun 14:00` for Sunday 14:00 local time). When empty, the weekly window rolls relative to the oldest message in the last 7 days."
+        },
         "copilotUsage.enabled": {
           "type": "boolean",
           "default": true,
